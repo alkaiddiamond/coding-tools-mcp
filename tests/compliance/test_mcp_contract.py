@@ -883,6 +883,47 @@ class MCPContractTests(ComplianceTestCase):
         finally:
             self.stop_process(process)
 
+    def test_oauth_dynamic_client_registration_survives_restart(self) -> None:
+        port = free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        client_store = self.workspace.root / "oauth-clients.json"
+        env = self.oauth_server_env(
+            CODING_TOOLS_MCP_OAUTH_PASSWORD="test-password",
+            CODING_TOOLS_MCP_OAUTH_TOKEN_SECRET=bytes(range(32)).hex(),
+            CODING_TOOLS_MCP_OAUTH_CLIENT_STORE=str(client_store),
+        )
+        process = self.start_oauth_server(port, env)
+        try:
+            self.wait_for_json(f"{base_url}/.well-known/oauth-authorization-server")
+            client_id = self.oauth_register_client(base_url, "Persistent ChatGPT Connector")
+            persisted = json.loads(client_store.read_text(encoding="utf-8"))
+            self.assertEqual(persisted.get("version"), 1)
+            self.assertEqual(persisted["clients"][0]["client_id"], client_id)
+            self.assertNotIn("client_secret", client_store.read_text(encoding="utf-8"))
+        finally:
+            self.stop_process(process)
+
+        restarted = self.start_oauth_server(port, env)
+        try:
+            self.wait_for_json(f"{base_url}/.well-known/oauth-authorization-server")
+            verifier = "p" * 43
+            code = self.oauth_authorization_code(
+                base_url,
+                client_id,
+                "test-password",
+                verifier,
+            )
+            token_status, token = self.oauth_token_request(
+                base_url,
+                client_id,
+                code,
+                verifier,
+            )
+            self.assertEqual(token_status, 200)
+            self.assertIsInstance(token.get("access_token"), str)
+        finally:
+            self.stop_process(restarted)
+
     def test_oauth_confidential_client_authentication_method_is_bound(self) -> None:
         port = free_port()
         base_url = f"http://127.0.0.1:{port}"
@@ -2009,6 +2050,7 @@ class MCPContractTests(ComplianceTestCase):
             "CODING_TOOLS_MCP_OAUTH_TOKEN_SECRET",
             "CODING_TOOLS_MCP_OAUTH_TOKEN_TTL",
             "CODING_TOOLS_MCP_OAUTH_REDIRECT_URIS",
+            "CODING_TOOLS_MCP_OAUTH_CLIENT_STORE",
             "CODING_TOOLS_MCP_SERVER_URL",
             "CODING_TOOLS_MCP_AUTH_TOKEN",
             "CODING_TOOLS_MCP_OAUTH_MODE",

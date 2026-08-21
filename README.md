@@ -2,6 +2,18 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+> [!IMPORTANT]
+> This repository is a fork of
+> [xyTom/coding-tools-mcp](https://github.com/xyTom/coding-tools-mcp).
+> The fork-specific change persists RFC 7591 dynamic OAuth client
+> registrations per desktop profile. ChatGPT and other OAuth MCP connectors
+> can therefore keep their registered `client_id` across MCP, desktop, and
+> machine restarts, as long as the public URL and OAuth token secret remain
+> unchanged. The registry is written atomically with owner-only permissions;
+> confidential client secrets are stored only as SHA-256 digests. Changing the
+> OAuth issuer or public domain still requires a new authorization because
+> tokens and resources must not be reused across issuers.
+
 > Give any AI chat or agent a safe pair of hands on your codebase.
 
 [![PyPI](https://img.shields.io/pypi/v/coding-tools-mcp)](https://pypi.org/project/coding-tools-mcp/)

@@ -186,6 +186,35 @@ class DesktopI18nTests(unittest.TestCase):
 
 
 class DesktopRuntimeSafetyTests(unittest.TestCase):
+    def test_oauth_runtime_uses_profile_scoped_client_store(self) -> None:
+        profile = build_profile(str(REPO_ROOT), "review")
+        profile.auth.type = "oauth"
+        profile.tunnel.type = "cloudflare"
+        profile.tunnel.cloudflare_mode = "named"
+        profile.tunnel.public_url = "https://mcp.example.com"
+        manager = runtime.RuntimeManager()
+
+        class FakePopen:
+            pid = 4242
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            log_dir = Path(temporary_directory)
+            with (
+                mock.patch.object(manager, "_resolve_command", return_value=["coding-tools-mcp"]),
+                mock.patch.object(runtime, "log_dir_for_profile", return_value=log_dir),
+                mock.patch.object(runtime.subprocess, "Popen", return_value=FakePopen()) as popen,
+                mock.patch.object(manager, "_wait_for_port_state", return_value=True),
+                mock.patch.object(manager, "_find_pid_by_port", return_value=4242),
+            ):
+                manager._start_runtime_process(profile)
+
+        environment = popen.call_args.kwargs["env"]
+        self.assertEqual(environment["CODING_TOOLS_MCP_SERVER_URL"], "https://mcp.example.com")
+        self.assertEqual(
+            environment["CODING_TOOLS_MCP_OAUTH_CLIENT_STORE"],
+            str(log_dir / "oauth-clients.json"),
+        )
+
     def test_bearer_token_is_passed_via_environment_only(self) -> None:
         profile = build_profile(str(REPO_ROOT), "review")
         profile.auth.type = "bearer"

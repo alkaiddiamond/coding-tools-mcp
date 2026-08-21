@@ -278,16 +278,20 @@ class RuntimeManager:
 
     def _start_runtime_process(self, profile: WorkspaceProfile) -> tuple[subprocess.Popen[str], int]:
         command = self._resolve_command(profile)
+        log_dir = log_dir_for_profile(profile.id)
         env = os.environ.copy()
         server_url = self._server_url_for_profile(profile)
         if server_url:
             env["CODING_TOOLS_MCP_SERVER_URL"] = server_url
         else:
             env.pop("CODING_TOOLS_MCP_SERVER_URL", None)
+        if profile.auth.type == "oauth":
+            env["CODING_TOOLS_MCP_OAUTH_CLIENT_STORE"] = str(log_dir / "oauth-clients.json")
+        else:
+            env.pop("CODING_TOOLS_MCP_OAUTH_CLIENT_STORE", None)
         self._configure_pythonpath_for_local_repo(command, env)
         args = command + self._runtime_args(profile, env)
 
-        log_dir = log_dir_for_profile(profile.id)
         stdout_path = log_dir / "stdout.log"
         stderr_path = log_dir / "stderr.log"
         stdout_handle = stdout_path.open("w", encoding="utf-8")

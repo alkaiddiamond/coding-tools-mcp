@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import jwt
@@ -25,6 +29,7 @@ OAUTH_RESPONSE_TYPES_SUPPORTED = ("code",)
 MAX_REDIRECT_URIS = 10
 MAX_REGISTERED_CLIENTS = 1_024
 MAX_PENDING_CODES = 256
+OAUTH_CLIENT_STORE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -48,11 +53,116 @@ class OAuthClient:
 
 
 class OAuthClientRegistry:
-    """Thread-safe RFC 7591 client registry for one server process."""
+    """Thread-safe RFC 7591 client registry with optional durable storage."""
 
-    def __init__(self) -> None:
-        self._clients: dict[str, OAuthClient] = {}
+    def __init__(self, storage_path: str | Path | None = None) -> None:
+        self._storage_path = Path(storage_path) if storage_path is not None else None
+        self._clients = self._load_clients()
         self._lock = threading.Lock()
+
+    def _load_clients(self) -> dict[str, OAuthClient]:
+        path = self._storage_path
+        if path is None:
+            return {}
+        try:
+            if not path.exists():
+                return {}
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("OAuth client store could not be read") from exc
+        if not isinstance(payload, dict) or payload.get("version") != OAUTH_CLIENT_STORE_VERSION:
+            raise ValueError("OAuth client store has an unsupported format")
+        records = payload.get("clients")
+        if not isinstance(records, list) or len(records) > MAX_REGISTERED_CLIENTS:
+            raise ValueError("OAuth client store has an invalid client list")
+        clients: dict[str, OAuthClient] = {}
+        for record in records:
+            client = self._client_from_record(record)
+            if client.client_id in clients:
+                raise ValueError("OAuth client store contains duplicate client IDs")
+            clients[client.client_id] = client
+        return clients
+
+    @staticmethod
+    def _client_from_record(record: Any) -> OAuthClient:
+        if not isinstance(record, dict):
+            raise ValueError("OAuth client store contains an invalid client")
+        client_id = record.get("client_id")
+        if (
+            not isinstance(client_id, str)
+            or not client_id
+            or len(client_id) > 512
+            or any(ord(character) < 0x21 for character in client_id)
+        ):
+            raise ValueError("OAuth client store contains an invalid client ID")
+        redirects = validate_redirect_uris(record.get("redirect_uris"))
+        method = record.get("token_endpoint_auth_method")
+        if method not in {"none", "client_secret_post", "client_secret_basic"}:
+            raise ValueError("OAuth client store contains an invalid authentication method")
+        client_name = record.get("client_name")
+        if client_name is not None and (not isinstance(client_name, str) or len(client_name) > 200):
+            raise ValueError("OAuth client store contains an invalid client name")
+        secret_digest = record.get("secret_digest")
+        if method == "none":
+            if secret_digest is not None:
+                raise ValueError("OAuth public client must not have a secret digest")
+        elif not isinstance(secret_digest, str) or re.fullmatch(r"[0-9a-f]{64}", secret_digest) is None:
+            raise ValueError("OAuth confidential client has an invalid secret digest")
+        issued_at = record.get("issued_at")
+        if not isinstance(issued_at, int) or issued_at < 0:
+            raise ValueError("OAuth client store contains an invalid issue time")
+        return OAuthClient(
+            client_id=client_id,
+            redirect_uris=redirects,
+            token_endpoint_auth_method=method,
+            client_name=client_name,
+            secret_digest=secret_digest,
+            issued_at=issued_at,
+        )
+
+    def _persist_locked(self) -> None:
+        path = self._storage_path
+        if path is None:
+            return
+        payload = {
+            "version": OAUTH_CLIENT_STORE_VERSION,
+            "clients": [
+                {
+                    "client_id": client.client_id,
+                    "redirect_uris": list(client.redirect_uris),
+                    "token_endpoint_auth_method": client.token_endpoint_auth_method,
+                    "client_name": client.client_name,
+                    "secret_digest": client.secret_digest,
+                    "issued_at": client.issued_at,
+                }
+                for client in sorted(self._clients.values(), key=lambda item: item.client_id)
+            ],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        temporary_path = Path(temporary_name)
+        try:
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(descriptor, 0o600)
+            except (OSError, NotImplementedError):
+                pass
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                descriptor = -1
+                json.dump(payload, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, path)
+            try:
+                path.chmod(0o600)
+            except (OSError, NotImplementedError):
+                pass
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary_path.exists():
+                temporary_path.unlink()
 
     def add_preregistered(
         self,
@@ -70,7 +180,16 @@ class OAuthClientRegistry:
             secret_digest=_secret_digest(client_secret) if client_secret is not None else None,
         )
         with self._lock:
+            previous = self._clients.get(client_id)
             self._clients[client_id] = client
+            try:
+                self._persist_locked()
+            except OSError as exc:
+                if previous is None:
+                    del self._clients[client_id]
+                else:
+                    self._clients[client_id] = previous
+                raise ValueError("OAuth client registration could not be persisted") from exc
 
     def register(self, metadata: dict[str, Any]) -> dict[str, Any]:
         redirects = validate_redirect_uris(metadata.get("redirect_uris"))
@@ -108,6 +227,11 @@ class OAuthClientRegistry:
                 secret_digest=_secret_digest(client_secret) if client_secret is not None else None,
             )
             self._clients[client_id] = client
+            try:
+                self._persist_locked()
+            except OSError as exc:
+                del self._clients[client_id]
+                raise ValueError("OAuth client registration could not be persisted") from exc
         response: dict[str, Any] = {
             "client_id": client.client_id,
             "client_id_issued_at": client.issued_at,
